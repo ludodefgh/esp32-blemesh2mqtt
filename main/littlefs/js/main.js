@@ -727,8 +727,17 @@ function loadNodes() {
       const unprovisionedContainer = document.getElementById("unprovisioned");
       if (!nodesContainer || !unprovisionedContainer) return;
 
+      // Keep the cards' open tab across a refresh.
+      const advancedOpen = new Set(Array.from(nodesContainer.querySelectorAll('.node'))
+        .filter(n => n.querySelector('.node-tab.active[data-tab="advanced"]'))
+        .map(n => n.dataset.uuid));
       nodesContainer.innerHTML = '';
       unprovisionedContainer.innerHTML = '';
+      setTimeout(() => advancedOpen.forEach(uuid => {
+        const card = nodesContainer.querySelector(`.node[data-uuid="${uuid}"]`);
+        const btn = card && card.querySelector('.node-tab[data-tab="advanced"]');
+        if (btn) switchNodeTab(btn);
+      }), 0);
 
       const provisioned = data.provisioned || [];
       const unprovisioned = data.unprovisioned || [];
@@ -851,6 +860,7 @@ function renderNodeCard(m) {
         <output>${m.level || 0}</output>
       </div>`;
   }
+  if (m.extraControls) controls += m.extraControls;
   if (!controls) {
     controls = `<p class="control-none">${m.noControlsText}</p>`;
   }
@@ -892,13 +902,124 @@ function renderNodeCard(m) {
   return el;
 }
 
+// ---- Nordlux lights: own protocol (see ble_mesh_commands.h), one endpoint /node/nordlux.
+function nordluxPost(uuid, body, reload) {
+  return postNode('/node/nordlux', `uuid=${encodeURIComponent(uuid)}&${body}`)
+    .then(r => {
+      if (!r.ok) { showToast('Command could not be sent', 'error'); return; }
+      // The light is read back ~2.5 s after a command.
+      if (reload) setTimeout(loadNodes, 4000);
+    })
+    .catch(() => showToast('Network error while sending the command', 'error'));
+}
+
+function nordluxSlider(uuid, el, key, suffix) {
+  const out = el.parentElement.querySelector('output');
+  if (out) out.value = el.value + (suffix || '');
+  throttlePost(`nx-${key}-${uuid}`, () => nordluxPost(uuid, `${key}=${el.value}`, false));
+}
+
+function nordluxColor(uuid, el) {
+  const hex = el.value.replace('#', '');
+  const r = parseInt(hex.substr(0, 2), 16), g = parseInt(hex.substr(2, 2), 16), b = parseInt(hex.substr(4, 2), 16);
+  throttlePost(`nx-rgb-${uuid}`, () => nordluxPost(uuid, `r=${r}&g=${g}&b=${b}`, false));
+}
+
+function hex2(v) { return ('0' + (v | 0).toString(16)).slice(-2); }
+
+function createNordluxElement(node) {
+  const n = node.nordlux;
+  const u = node.uuid;
+  const q = `'${esc(u)}'`;
+  const rgbHex = `#${hex2(n.r)}${hex2(n.g)}${hex2(n.b)}`;
+  const warmth = Math.round((n.temp_raw - 800) * 100 / 100);
+  const lastReply = n.last_reply_s < 0 ? 'never' : (n.last_reply_s < 60 ? `${n.last_reply_s} s ago` : `${Math.round(n.last_reply_s / 60)} min ago`);
+  const extra = `
+      <div class="control-row">
+        <span class="control-label">On</span>
+        <label class="toggle-switch">
+          <input type="checkbox" ${n.on ? 'checked' : ''} onchange="nordluxPost(${q}, 'state=' + (this.checked ? 'ON' : 'OFF'), true)">
+          <span class="toggle-track"></span>
+        </label>
+      </div>
+      <div class="slider-row" title="Brightness (1–100 %)">
+        <span class="slider-tag">💡</span>
+        <input type="range" min="1" max="100" step="1" value="${n.brightness}" oninput="nordluxSlider(${q}, this, 'brightness', ' %')">
+        <output>${n.brightness} %</output>
+      </div>
+      <div class="slider-row" title="White temperature: warm ↔ cold (switches the light to white)">
+        <span class="slider-tag">🌡</span>
+        <input type="range" class="temp-slider" min="${n.min_kelvin}" max="${n.max_kelvin}" step="100" value="${n.kelvin}" oninput="nordluxSlider(${q}, this, 'kelvin', ' K')">
+        <output>${n.kelvin} K</output>
+      </div>
+      <div class="control-row" title="Colour (switches the light to colour mode)">
+        <span class="control-label">Colour</span>
+        <input type="color" value="${rgbHex}" oninput="nordluxColor(${q}, this)">
+      </div>
+      <div class="control-row">
+        <span class="control-label">Mode</span>
+        <span class="info-value">${n.mode === 'rgb' ? 'Colour' : 'White'}</span>
+      </div>
+      <div class="control-row" title="The light always turns on when mains power returns. With Turn off, the bridge switches it off again (within ~15 s) if it was off before.">
+        <span class="control-label">Power-on behavior</span>
+        <select onchange="nordluxPost(${q}, 'power_on=' + this.value, true)">
+          <option value="0" ${n.power_on === 0 ? 'selected' : ''}>Stay on (light default)</option>
+          <option value="1" ${n.power_on !== 0 ? 'selected' : ''}>Turn off</option>
+        </select>
+      </div>`;
+
+  const info = [
+    ['UUID', node.uuid],
+    ['Address', node.unicast || '—'],
+    ['Manufacturer', node.company || '—'],
+    ['Type', 'Nordlux Smart (own protocol)'],
+    ['Elements', node.elements],
+    ['Actual state', n.on ? 'on' : 'off'],
+    ['Requested state (HA)', n.desired_on ? 'on' : 'off'],
+    ['Brightness', `${n.brightness} %`],
+    ['Mode', n.mode === 'rgb' ? `colour ${rgbHex}` : 'white'],
+    ['White (light raw value)', `${n.temp_raw} (800 warm – 900 cold), ~${n.kelvin} K`],
+    ['Power-on behavior', n.power_on_name],
+    ['Reachability', n.misses === 0 ? 'answering' : `last ${n.misses} poll(s) unanswered`],
+    ['Last answer', lastReply],
+  ];
+
+  return renderNodeCard({
+    kind: 'node',
+    id: u,
+    name: node.name,
+    editableName: true,
+    // A few lost answers are normal on a weak link: offline only after 90 s without one.
+    online: !!node.unicast && n.last_reply_s >= 0 && n.last_reply_s < 90,
+    has: { onoff: false, lightness: false, hsl: false, ctl: false, level: false },
+    extraControls: extra,
+    maxLightness: 100,
+    temp: tempRange(n.min_kelvin, n.max_kelvin, n.kelvin),
+    noControlsText: '',
+    info,
+    actions: `
+      <button class="btn btn-secondary btn-small" onclick="loadNodes()"><span class="icon">🔄</span> Refresh</button>
+      <button class="btn btn-secondary btn-small" onclick="sendMqttStatus('${u}')"><span class="icon">📊</span> MQTT Status</button>
+      <button class="btn btn-secondary btn-small" onclick="sendMqttDiscovery('${u}')"><span class="icon">📡</span> MQTT Discovery</button>
+      <button class="btn btn-danger btn-small" onclick="unprovision('${u}')"><span class="icon">🗑️</span> Unprovision</button>`,
+  });
+}
+
 function createNodeElement(node) {
+  if (node.nordlux) return createNordluxElement(node);
   // Feature bitmask (mirrors node_supported_features_t in ble_mesh_control.h).
   const F_ONOFF = 1, F_LIGHTNESS = 2, F_HSL = 4, F_CTL = 8;
   const f = node.features || 0;
   const u = node.uuid;
   const info = [['UUID', node.uuid], ['Address', node.unicast || '—']];
   if (node.company) info.push(['Manufacturer', node.company]);
+  if (node.company_id) info.push(['Company ID', '0x' + node.company_id.toString(16).toUpperCase().padStart(4, '0')]);
+  if (node.elements !== undefined) info.push(['Elements', node.elements]);
+  const fl = [];
+  if (f & F_ONOFF) fl.push('OnOff'); if (f & F_LIGHTNESS) fl.push('Lightness'); if (f & F_HSL) fl.push('HSL'); if (f & F_CTL) fl.push('CTL');
+  info.push(['Features', fl.length ? fl.join(', ') : 'none / unknown']);
+  info.push(['Lightness range', `${node.min_lightness}–${node.max_lightness}`]);
+  if (f & F_CTL) info.push(['Temperature range', `${node.min_temp}–${node.max_temp} K`]);
 
   return renderNodeCard({
     kind: 'node',
@@ -1649,6 +1770,13 @@ document.addEventListener("DOMContentLoaded", function () {
   
   // Refresh MQTT status every 10 seconds
   setInterval(loadMqttStatus, 10000);
+  // Real state of the lights (Nordlux ones are polled by the bridge). Skip while the user is
+  // using a control or editing a name, so the card isn't rebuilt under them.
+  setInterval(() => {
+    const a = document.activeElement;
+    if (document.hidden || (a && a.closest && a.closest('.node')) || document.querySelector('.node-name-input:not([hidden])')) return;
+    loadNodes();
+  }, 15000);
   
   // Load nodes data
   loadNodes();

@@ -418,6 +418,69 @@ esp_err_t set_onoff_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Nordlux lights: one endpoint taking the same fields as Home Assistant's command.
+// Form: uuid=..&state=ON|OFF&brightness=1-100&r=&g=&b=&kelvin=&power_on=0|1
+esp_err_t nordlux_handler(httpd_req_t *req)
+{
+    char body[256] = {0};
+    auto node_info = parse_node_from_form(req, body, sizeof(body));
+    if (!node_info)
+        return ESP_FAIL;
+    if (!node_is_nordlux(node_info))
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Not a Nordlux light");
+        return ESP_FAIL;
+    }
+    auto field = [&body](const char *key, int &out) {
+        char pat[16];
+        snprintf(pat, sizeof(pat), "%s=", key);
+        for (const char *p = strstr(body, pat); p; p = strstr(p + 1, pat))
+        {
+            if (p == body || p[-1] == '&')
+                return sscanf(p + strlen(pat), "%d", &out) == 1;
+        }
+        return false;
+    };
+    int v = 0;
+    if (field("power_on", v))
+    {
+        nordlux_set_power_policy(node_info, (uint8_t)v);
+        mqtt_node_send_status(node_info);
+    }
+    cJSON *cmd = cJSON_CreateObject();
+    bool any = false;
+    const char *ps = strstr(body, "state=");
+    if (ps && (ps == body || ps[-1] == '&'))
+    {
+        cJSON_AddStringToObject(cmd, "state", strncmp(ps + 6, "OFF", 3) == 0 ? "OFF" : "ON");
+        any = true;
+    }
+    if (field("brightness", v))
+    {
+        cJSON_AddNumberToObject(cmd, "brightness", v);
+        any = true;
+    }
+    int r, g, b;
+    if (field("r", r) && field("g", g) && field("b", b))
+    {
+        cJSON *color = cJSON_AddObjectToObject(cmd, "color");
+        cJSON_AddNumberToObject(color, "r", r);
+        cJSON_AddNumberToObject(color, "g", g);
+        cJSON_AddNumberToObject(color, "b", b);
+        any = true;
+    }
+    if (field("kelvin", v))
+    {
+        cJSON_AddNumberToObject(cmd, "color_temp", v);
+        any = true;
+    }
+    if (any)
+        nordlux_handle_command(node_info, cmd);
+    cJSON_Delete(cmd);
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
 esp_err_t set_hsl_handler(httpd_req_t *req)
 {
     char body[256] = {0};
@@ -1114,7 +1177,36 @@ esp_err_t nodes_json_handler(httpd_req_t *req)
                  min_hue, max_hue, min_saturation, max_saturation,
                  curr_temp, min_temp, max_temp,
                  min_lightness, max_lightness);
+        // Close the object later: add the extra details first.
+        size_t len = strlen(buf);
+        if (len > 2 && buf[len - 1] == '}')
+            buf[len - 1] = '\0';
         httpd_resp_sendstr_chunk(req, buf);
+        {
+            char extra[512];
+            auto node_info = node_manager().get_node(device_uuid128{node->dev_uuid});
+            snprintf(extra, sizeof(extra), ", \"elements\": %u, \"company_id\": %u, \"net_idx\": %u",
+                     node->element_num, node_info ? node_info->company_id : 0, node->net_idx);
+            httpd_resp_sendstr_chunk(req, extra);
+            if (node_info && node_is_nordlux(node_info))
+            {
+                const nordlux_state &st = nordlux_state_for(node_info->unicast);
+                const int64_t now = esp_timer_get_time();
+                const int kelvin = NORDLUX_KELVIN_MIN + (st.temp - NORDLUX_TEMP_MIN) * (NORDLUX_KELVIN_MAX - NORDLUX_KELVIN_MIN) /
+                                                            (NORDLUX_TEMP_MAX - NORDLUX_TEMP_MIN);
+                snprintf(extra, sizeof(extra),
+                         ", \"nordlux\": { \"on\": %s, \"desired_on\": %s, \"brightness\": %u, \"mode\": \"%s\", "
+                         "\"temp_raw\": %u, \"kelvin\": %d, \"r\": %u, \"g\": %u, \"b\": %u, "
+                         "\"power_on\": %u, \"power_on_name\": \"%s\", \"reachable\": %s, \"misses\": %u, "
+                         "\"last_reply_s\": %d, \"min_kelvin\": %d, \"max_kelvin\": %d }",
+                         st.on ? "true" : "false", st.desired_on ? "true" : "false", st.pct, st.rgb_mode ? "rgb" : "white",
+                         st.temp, kelvin, st.r, st.g, st.b, st.power_policy, nordlux_power_policy_name(st.power_policy),
+                         st.reachable ? "true" : "false", st.misses,
+                         st.last_reply_us ? (int)((now - st.last_reply_us) / 1000000) : -1, NORDLUX_KELVIN_MIN, NORDLUX_KELVIN_MAX);
+                httpd_resp_sendstr_chunk(req, extra);
+            }
+        }
+        httpd_resp_sendstr_chunk(req, " }");
         first_node = false;
     }
 #endif
@@ -1943,6 +2035,10 @@ esp_err_t node_wildcard_handler(httpd_req_t *req)
     else if (strstr(req->uri, "/node/set_onoff"))
     {
         return set_onoff_handler(req);
+    }
+    else if (strstr(req->uri, "/node/nordlux"))
+    {
+        return nordlux_handler(req);
     }
     else if (strstr(req->uri, "/node/set_hsl"))
     {

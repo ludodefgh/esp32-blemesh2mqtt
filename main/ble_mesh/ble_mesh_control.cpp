@@ -561,9 +561,39 @@ static esp_ble_mesh_model_t root_models[] = {
     ESP_BLE_MESH_MODEL_LIGHT_CTL_CLI(NULL, &ctl_cli),
 };
 
-static esp_ble_mesh_elem_t elements[] = {
-    ESP_BLE_MESH_ELEMENT(0, root_models, ESP_BLE_MESH_MODEL_NONE),
+// Nordlux vendor client (company 0x1111). The Harlow's vendor server is 0x1111:0x3333; the app sends
+// colour as vendor opcode 0xD2 (ESP_BLE_MESH_MODEL_OP_3(0x12, 0x1111)). See github.com/sbarasco/nordlux-harlow.
+#define NORDLUX_CID 0x1111
+#define NORDLUX_VND_CLI_ID 0x3334
+static esp_ble_mesh_model_op_t nordlux_vnd_op[] = {
+    ESP_BLE_MESH_MODEL_OP(ESP_BLE_MESH_MODEL_OP_3(0x13, NORDLUX_CID), 0),
+    ESP_BLE_MESH_MODEL_OP_END,
 };
+static esp_ble_mesh_model_t vnd_models[] = {
+    ESP_BLE_MESH_VENDOR_MODEL(NORDLUX_CID, NORDLUX_VND_CLI_ID, nordlux_vnd_op, NULL, NULL),
+};
+
+static esp_ble_mesh_elem_t elements[] = {
+    ESP_BLE_MESH_ELEMENT(0, root_models, vnd_models),
+};
+
+esp_err_t ble_mesh_nordlux_vendor_send(uint16_t dst, uint8_t op3, const uint8_t *data, uint16_t len)
+{
+    static bool bound = false;
+    if (!bound)
+    {
+        esp_err_t berr = esp_ble_mesh_provisioner_bind_app_key_to_local_model(PROV_OWN_ADDR, store.app_idx, NORDLUX_VND_CLI_ID, NORDLUX_CID);
+        LOG_INFO(TAG, "[nordlux] local bind vendor client: %s", esp_err_to_name(berr));
+        bound = (berr == ESP_OK);
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    esp_ble_mesh_msg_ctx_t ctx = {};
+    ctx.net_idx = store.net_idx;
+    ctx.app_idx = store.app_idx;
+    ctx.addr = dst;
+    ctx.send_ttl = 3;
+    return esp_ble_mesh_server_model_send_msg(&vnd_models[0], &ctx, ESP_BLE_MESH_MODEL_OP_3(op3, NORDLUX_CID), len, (uint8_t *)data);
+}
 
 static esp_ble_mesh_comp_t composition = {
     .cid = CID_ESP,
@@ -1119,6 +1149,8 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
             // esp_ble_mesh_generic_client_set_state_t set_state = {0};
             node->onoff = param->status_cb.onoff_status.present_onoff;
             LOG_INFO(TAG, "ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET onoff: 0x%02x", node->onoff);
+            if (node_is_nordlux(node))
+                nordlux_on_onoff_status(node, node->onoff);
         }
         break;
 
@@ -1166,6 +1198,8 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
         {
             LOG_WARN(TAG, "TIMEOUT: OnOFF Get");
+            if (node_is_nordlux(node))
+                nordlux_on_poll_timeout(node);
 
             break;
         }
@@ -1351,6 +1385,9 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
                      param->status_cb.ctl_status.remain_time,
                      param->status_cb.ctl_status.target_ctl_lightness,
                      param->status_cb.ctl_status.target_ctl_temperature);
+            if (node_is_nordlux(node))
+                nordlux_on_ctl_status(node, param->status_cb.ctl_status.present_ctl_lightness,
+                                      param->status_cb.ctl_status.present_ctl_temperature);
         }
         break;
 
@@ -1388,6 +1425,8 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
 
     case ESP_BLE_MESH_LIGHT_CLIENT_TIMEOUT_EVT:
         LOG_ERROR("LIGHT_CLI", "Timeout event received for opcode 0x%04" PRIx32, opcode);
+        if (opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_GET && node_is_nordlux(node))
+            nordlux_on_poll_timeout(node);
 
         message_queue().handle_timeout(node, opcode);
         break;
@@ -1568,6 +1607,9 @@ esp_err_t ble_mesh_init(void)
         LOG_ERROR(TAG, "Failed to initialize mesh stack (err %d)", err);
         return err;
     }
+#ifdef CONFIG_BLE_MESH_PROVISIONER
+    nordlux_start_poll_task();
+#endif
 
     if (mesh_cfg.mode == MESH_MODE_JOIN_EXISTING)
     {
@@ -2138,6 +2180,13 @@ void ble_mesh_refresh_node(const std::shared_ptr<bm2mqtt_node_info>& node_info, 
         node_info->elem_num = node->element_num;
     }
 
+    if (node_is_nordlux(node_info))
+    {
+        // Its SIG states don't follow the LEDs except OnOff and CTL; the Nordlux poll task reads those.
+        LOG_INFO(TAG, "Node 0x%04X is a Nordlux light: state is polled by nordlux_poll", node_info->unicast);
+        return;
+    }
+
     if (node_info->features & FEATURE_GENERIC_ONOFF)
     {
         LOG_INFO(TAG, "Refreshing ON/OFF for node 0x%04X", node_info->unicast);
@@ -2337,6 +2386,14 @@ void ble_mesh_republish_all_nodes_to_mqtt(void)
     LOG_INFO(TAG, "Republishing all nodes to MQTT");
     node_manager().for_each_node([](std::shared_ptr<bm2mqtt_node_info>& node)
     {
+        if (node_is_nordlux(node))
+        {
+            // Its SIG Gets mostly time out and would hold the queued discovery back for minutes.
+            mqtt_subscribe_node(mqtt_get_client(), node);
+            mqtt_send_discovery(node);
+            mqtt_node_send_status(node);
+            return;
+        }
         message_queue().enqueue(node, message_payload{
             .send = [](std::shared_ptr<bm2mqtt_node_info> &node)
             {

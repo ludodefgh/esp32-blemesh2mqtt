@@ -23,6 +23,9 @@ std::string mqtt_get_node_discovery_id(const std::shared_ptr<bm2mqtt_node_info>&
 
 // Node communication functions
 void mqtt_node_send_status(const std::shared_ptr<bm2mqtt_node_info>& node_info);
+// Apply a Home Assistant JSON light command ({"state","brightness","color":{r,g,b},"color_temp"}) to a Nordlux light.
+struct cJSON;
+void nordlux_handle_command(const std::shared_ptr<bm2mqtt_node_info>& node_info, const cJSON *cmd);
 void mqtt_send_discovery(const std::shared_ptr<bm2mqtt_node_info>& node_info);
 void mqtt_remove_node(const std::shared_ptr<bm2mqtt_node_info>& node_info);
 int mqtt_send_status(int argc, char **argv);
