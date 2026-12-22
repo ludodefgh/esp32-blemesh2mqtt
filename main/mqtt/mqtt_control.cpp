@@ -149,6 +149,11 @@ void mqtt_subscribe_node(esp_mqtt_client_handle_t client, const std::shared_ptr<
         const std::string pos_topic = get_node_base_topic(node_info) + "/set_position";
         esp_mqtt_client_subscribe(client, pos_topic.c_str(), 0);
     }
+    if (node_is_nordlux(node_info))
+    {
+        const std::string power_topic = get_node_base_topic(node_info) + "/power_on/set";
+        esp_mqtt_client_subscribe(client, power_topic.c_str(), 0);
+    }
 }
 
 /*
@@ -446,7 +451,18 @@ std::unique_ptr<cJSON> make_node_discovery_message(std::shared_ptr<bm2mqtt_node_
             cJSON_AddItemToObject(root, "schema", cJSON_CreateString("json"));
 
             const uint16_t light_features = FEATURE_LIGHT_LIGHTNESS | FEATURE_LIGHT_HSL | FEATURE_LIGHT_CTL;
-            if (node->features & light_features)
+            const bool nordlux = node_is_nordlux(node);
+            if (nordlux)
+            {
+                // Nordlux brightness is a percentage; colour is a vendor message, white temperature a raw
+                // 800..900 value mapped onto 2700..6500 K.
+                cJSON_AddItemToObject(root, "brightness", cJSON_CreateBool(1));
+                cJSON_AddNumberToObject(root, "brightness_scale", 100);
+                cJSON_AddItemToObject(root, "color_temp_kelvin", cJSON_CreateBool(1));
+                cJSON_AddNumberToObject(root, "min_kelvin", NORDLUX_KELVIN_MIN);
+                cJSON_AddNumberToObject(root, "max_kelvin", NORDLUX_KELVIN_MAX);
+            }
+            else if (node->features & light_features)
             {
                 cJSON_AddItemToObject(root, "brightness", cJSON_CreateBool(1));
                 cJSON_AddNumberToObject(root, "brightness_scale", node->max_lightness);
@@ -454,7 +470,12 @@ std::unique_ptr<cJSON> make_node_discovery_message(std::shared_ptr<bm2mqtt_node_
 
             cJSON *sup_clrm = nullptr;
             cJSON_AddItemToObject(root, "sup_clrm", sup_clrm = cJSON_CreateArray());
-            if (sup_clrm != nullptr)
+            if (sup_clrm != nullptr && nordlux)
+            {
+                cJSON_AddItemToArray(sup_clrm, cJSON_CreateString("color_temp"));
+                cJSON_AddItemToArray(sup_clrm, cJSON_CreateString("rgb"));
+            }
+            else if (sup_clrm != nullptr)
             {
                 bool has_color = false;
                 if (node->features & FEATURE_LIGHT_CTL)
@@ -506,10 +527,33 @@ std::unique_ptr<cJSON> make_status_message(const std::shared_ptr<bm2mqtt_node_in
         }
         else
         {
-            cJSON_AddStringToObject(root, "state", node_info->onoff ? "ON" : "OFF");
+            const bool nordlux = node_is_nordlux(node_info);
+            const nordlux_state nst = nordlux ? nordlux_state_for(node_info->unicast) : nordlux_state{};
+            cJSON_AddStringToObject(root, "state", (nordlux ? nst.on : node_info->onoff) ? "ON" : "OFF");
 
             const uint16_t light_features = FEATURE_LIGHT_LIGHTNESS | FEATURE_LIGHT_HSL | FEATURE_LIGHT_CTL;
-            if (!(node_info->features & light_features))
+            if (nordlux)
+            {
+                // The SIG states it reports don't follow its LEDs: report what we last commanded.
+                cJSON_AddNumberToObject(root, "brightness", nst.pct);
+                cJSON_AddStringToObject(root, "power_on", nordlux_power_policy_name(nst.power_policy));
+                if (nst.rgb_mode)
+                {
+                    cJSON_AddStringToObject(root, "color_mode", "rgb");
+                    cJSON *color = cJSON_AddObjectToObject(root, "color");
+                    cJSON_AddNumberToObject(color, "r", nst.r);
+                    cJSON_AddNumberToObject(color, "g", nst.g);
+                    cJSON_AddNumberToObject(color, "b", nst.b);
+                }
+                else
+                {
+                    cJSON_AddStringToObject(root, "color_mode", "color_temp");
+                    cJSON_AddNumberToObject(root, "color_temp",
+                                            NORDLUX_KELVIN_MIN + (nst.temp - NORDLUX_TEMP_MIN) * (NORDLUX_KELVIN_MAX - NORDLUX_KELVIN_MIN) /
+                                                                     (NORDLUX_TEMP_MAX - NORDLUX_TEMP_MIN));
+                }
+            }
+            else if (!(node_info->features & light_features))
             {
                 // OnOff-only node: state alone, no color_mode/brightness
             }
@@ -705,6 +749,24 @@ void mqtt_parse_event_data(esp_mqtt_event_handle_t event)
                 return;
             }
 
+            if (node_is_nordlux(node_info) && topic.find("/power_on/set") != std::string::npos)
+            {
+                const std::string opt{event->data, static_cast<size_t>(event->data_len)};
+                const int policy = nordlux_power_policy_from_name(opt.c_str());
+                if (policy >= 0)
+                    nordlux_set_power_policy(node_info, (uint8_t)policy);
+                mqtt_node_send_status(node_info);
+                return;
+            }
+
+            if (node_is_nordlux(node_info))
+            {
+                CJsonPtr cmd(cJSON_ParseWithLength(event->data, event->data_len), cJSON_Delete);
+                if (cmd)
+                    nordlux_handle_command(node_info, cmd.get());
+                return;
+            }
+
             // Use RAII wrapper to prevent memory leaks
             CJsonPtr response(cJSON_ParseWithLength(event->data, event->data_len), cJSON_Delete);
             if (response)
@@ -894,6 +956,87 @@ void mqtt_node_send_status(const std::shared_ptr<bm2mqtt_node_info>& node_info)
     cJSON_free(json_data);
 }
 
+
+// Home Assistant's JSON light command (also sent by the web UI) for a Nordlux light.
+void nordlux_handle_command(const std::shared_ptr<bm2mqtt_node_info> &node_info, const cJSON *cmd_json)
+{
+    if (!node_info || !cmd_json)
+        return;
+    nordlux_state &st = nordlux_state_for(node_info->unicast);
+    const cJSON *state = cJSON_GetObjectItemCaseSensitive(cmd_json, "state");
+    const cJSON *brightness = cJSON_GetObjectItemCaseSensitive(cmd_json, "brightness");
+    const cJSON *color = cJSON_GetObjectItemCaseSensitive(cmd_json, "color");
+    const cJSON *color_temp = cJSON_GetObjectItemCaseSensitive(cmd_json, "color_temp");
+    if (cJSON_IsString(state) && strcmp(state->valuestring, "OFF") == 0)
+    {
+        ble_mesh_nordlux_send(node_info, 0, 15000, 0x00);
+        st.on = false;
+    }
+    else
+    {
+        const bool has_bri = cJSON_IsNumber(brightness);
+        const bool has_color = cJSON_IsObject(color);
+        const bool has_temp = cJSON_IsNumber(color_temp);
+        if (!st.on || !(has_bri || has_color || has_temp))
+        {
+            ble_mesh_nordlux_send(node_info, 0, 10000, 0x00);
+            st.on = true;
+        }
+        if (has_bri)
+        {
+            double value = brightness->valuedouble;
+            if (value > 100)
+            {
+                // Home Assistant still has an older discovery (0..65535): convert, and
+                // send it the current one.
+                value = value * 100.0 / 65535.0;
+                mqtt_send_discovery(node_info);
+            }
+            int pct = (int)(value + 0.5);
+            st.pct = (uint8_t)(pct < 1 ? 1 : (pct > 100 ? 100 : pct));
+        }
+        if (has_color)
+        {
+            auto channel = [&](const char *k, uint8_t cur) {
+                const cJSON *v = cJSON_GetObjectItemCaseSensitive(color, k);
+                if (!cJSON_IsNumber(v))
+                    return cur;
+                int x = (int)v->valuedouble;
+                return (uint8_t)(x < 0 ? 0 : (x > 255 ? 255 : x));
+            };
+            st.r = channel("r", st.r);
+            st.g = channel("g", st.g);
+            st.b = channel("b", st.b);
+            if (st.r == 0 && st.g == 0 && st.b == 0)
+                st.r = st.g = st.b = 1; // black would turn the light off
+            st.rgb_mode = true;
+            ble_mesh_nordlux_rgb(node_info, st.r, st.g, st.b, st.pct);
+        }
+        else if (has_temp)
+        {
+            int k = (int)color_temp->valuedouble;
+            if (k < 1000)
+                k = 1000000 / (k > 0 ? k : 1); // mireds from an older discovery
+            k = k < NORDLUX_KELVIN_MIN ? NORDLUX_KELVIN_MIN : (k > NORDLUX_KELVIN_MAX ? NORDLUX_KELVIN_MAX : k);
+            st.temp = (uint16_t)(NORDLUX_TEMP_MIN + (k - NORDLUX_KELVIN_MIN) * (NORDLUX_TEMP_MAX - NORDLUX_TEMP_MIN) /
+                                                        (NORDLUX_KELVIN_MAX - NORDLUX_KELVIN_MIN));
+            st.rgb_mode = false;
+            // A temperature also switches the light from RGB back to its white channel.
+            ble_mesh_nordlux_send(node_info, st.pct, st.temp, 0x04);
+        }
+        else if (has_bri)
+        {
+            if (st.rgb_mode)
+                ble_mesh_nordlux_rgb(node_info, st.r, st.g, st.b, st.pct);
+            else
+                ble_mesh_nordlux_send(node_info, st.pct, 901, 0x04);
+        }
+    }
+    node_info->onoff = st.on ? 1 : 0;
+    nordlux_note_command(node_info);
+    mqtt_node_send_status(node_info);
+}
+
 void mqtt_send_discovery(const std::shared_ptr<bm2mqtt_node_info>& node_info)
 {
     std::unique_ptr<cJSON> discovery_message = make_node_discovery_message(node_info);
@@ -903,6 +1046,43 @@ void mqtt_send_discovery(const std::shared_ptr<bm2mqtt_node_info>& node_info)
     LOG_INFO(TAG, "sent discovery publish successful, msg_id=%d", msg_id);
 
     cJSON_free(json_data);
+
+    if (node_is_nordlux(node_info) && discovery_message)
+    {
+        // A select next to the light: what the bridge does when the light comes back on after a power cut.
+        std::string topic = mqtt_get_node_discovery_id(node_info);
+        const std::string from = "homeassistant/light/", to = "homeassistant/select/";
+        if (topic.compare(0, from.size(), from) == 0)
+            topic.replace(0, from.size(), to);
+        const std::string suffix = "_light/config";
+        if (topic.size() > suffix.size() && topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0)
+            topic.replace(topic.size() - suffix.size(), suffix.size(), "_power_on/config");
+
+        cJSON *sel = cJSON_CreateObject();
+        for (const char *k : {"dev", "o", "~"})
+        {
+            if (const cJSON *item = cJSON_GetObjectItemCaseSensitive(discovery_message.get(), k))
+                cJSON_AddItemToObject(sel, k, cJSON_Duplicate(item, 1));
+        }
+        const cJSON *uniq = cJSON_GetObjectItemCaseSensitive(discovery_message.get(), "uniq_id");
+        std::string uniq_id = cJSON_IsString(uniq) ? std::string{uniq->valuestring} : std::string{"nordlux"};
+        uniq_id += "_power_on";
+        cJSON_AddStringToObject(sel, "uniq_id", uniq_id.c_str());
+        cJSON_AddStringToObject(sel, "name", "Power-on behavior");
+        cJSON_AddStringToObject(sel, "icon", "mdi:power-plug-outline");
+        cJSON_AddStringToObject(sel, "ent_cat", "config");
+        cJSON_AddStringToObject(sel, "cmd_t", "~/power_on/set");
+        cJSON_AddStringToObject(sel, "stat_t", "~/state");
+        cJSON_AddStringToObject(sel, "val_tpl", "{{ value_json.power_on }}");
+        cJSON *opts = cJSON_AddArrayToObject(sel, "options");
+        for (uint8_t p = 0; p <= NORDLUX_POWER_OFF; p++)
+            cJSON_AddItemToArray(opts, cJSON_CreateString(nordlux_power_policy_name(p)));
+        char *sel_json = cJSON_PrintUnformatted(sel);
+        esp_mqtt_client_publish(mqtt_client, topic.c_str(), sel_json, 0, 0, 0);
+        LOG_INFO(TAG, "sent power-on select discovery: %s", topic.c_str());
+        cJSON_free(sel_json);
+        cJSON_Delete(sel);
+    }
 }
 
 void mqtt_remove_node(const std::shared_ptr<bm2mqtt_node_info>& node_info)
