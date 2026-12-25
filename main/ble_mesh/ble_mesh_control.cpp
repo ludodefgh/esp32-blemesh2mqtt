@@ -927,8 +927,9 @@ static void ble_mesh_config_client_cb(esp_ble_mesh_cfg_client_cb_event_t event,
         {
             const uint8_t status = param->status_cb.appkey_status.status;
             LOG_INFO(TAG, "ESP_BLE_MESH_CFG_CLIENT_SET_STATE_EVT -- > ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD, status 0x%02X", status);
-            // 0x00 Success, 0x06 Key Index Already Stored (key is already on the node): both let binding go on.
-            if (status != 0x00 && status != 0x06)
+            // Re-adding the same key is a Success; 0x06 (Key Index Already Stored) means the node holds
+            // a different key at that index, so it couldn't decrypt anything we send.
+            if (status != 0x00)
             {
                 LOG_ERROR(TAG, "AppKey Add refused by node 0x%04X, status 0x%02X: not binding models", node->unicast, status);
                 break;
