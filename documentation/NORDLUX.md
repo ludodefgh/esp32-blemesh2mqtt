@@ -105,7 +105,8 @@ D2 11 11 | R | G | B | uv_lo | uv_hi | time | room | brightness
 
 - Opcode: 3-byte vendor opcode `0xD2` (`0xC0 | 0x12`), company `0x1111` (bytes `11 11`).
 - `R G B`: 0..255. `uv` = 0, `time` = 4, `room` = 0, as the app sends them. `brightness` is 0..100.
-- Black (0,0,0) switches the light off (from sbarasco). The bridge sends (1,1,1) instead.
+- Black (0,0,0) switches the light off (from sbarasco). The bridge never sends it: it always
+  sends the colour at full value and carries the brightness in its own byte.
 - It is sent from a vendor client model on the sender. The bridge registers
   `0x1111:0x3334` on its element 0 and binds AppKey 0 to it locally.
 - Verified: red (255,0,0), blue (0,0,255), purple (255,0,255).
@@ -145,11 +146,8 @@ the reply.
 After a power cut the light **always turns on**, with its last brightness and mode.
 
 - None of the messages above changes this.
-- The bridge works around it. With "Power-on behavior: Turn off" selected, it notices that
-  the light reports *on* after Home Assistant switched it *off*, and sends Off. The light is
-  on for up to one poll interval (~15 s).
-- A power cut while the light is on cannot be told apart from a lossy radio link. The light
-  then stays on.
+- The bridge doesn't work around it: Home Assistant sees the light turn on at the next poll
+  (~15 s).
 
 ## Other vendor messages in the app (not tested)
 
@@ -169,13 +167,23 @@ Silicon Labs lights, company `0x1111`, model `0x3333`:
 
 `room` and `uv` are 0 in everything the app sends to a single light.
 
+## In the bridge
+
+`main/ble_mesh/nordlux.cpp` (Standalone edition only) presents the light as a regular CTL + HSL
+light, so Home Assistant, the dashboard and the web API need nothing specific. It only replaces
+how commands are sent and how state is read:
+
+- White temperature 2700..6500 K is mapped linearly onto 800..900; hue/saturation become RGB.
+- A new command replaces one that is still waiting. The state is read back 2.5 s after a command
+  and polled every 15 s.
+
 ## Radio
 
 - The link is weak and lossy. Keep the ESP32 close to the light; a few metres with a clear
   path worked, further away and Composition Data was lost.
-- The ESP32 Bluetooth controller must filter duplicate advertisements **by device address
-  and advertising data** (`CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE=y`). With the default,
-  the light's replies stopped arriving about 45 s after boot.
+- On one ESP32, the light's replies stopped arriving about 45 s after boot until the Bluetooth
+  controller was set to filter duplicate advertisements by device address *and* advertising data
+  (`CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE=y`). The cause isn't confirmed.
 
 ## Factory reset (from sbarasco, not tried here)
 

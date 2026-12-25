@@ -16,6 +16,7 @@
 #include "debug/debug_commands_registry.h"
 #include "debug_console_common.h"
 #include "message_queue.h"
+#include "nordlux.h"
 
 #define TAG "MESH_COMMANDS"
 
@@ -42,6 +43,13 @@ void ble_mesh_ctl_set(const std::shared_ptr<bm2mqtt_node_info>& node_info)
         return;
 
     node_info->color_mode = color_mode_t::color_temp;
+
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_send_light(node_info);
+        return;
+    }
+
     // Values captured now: node_info may change (or be rewritten) before this is sent or retried.
     const uint16_t temperature = node_info->curr_temp;
     const uint16_t lightness = node_info->hsl_l;
@@ -76,6 +84,12 @@ void ble_mesh_ctl_temperature_set(const std::shared_ptr<bm2mqtt_node_info>& node
     LOG_INFO(TAG, "Setting CTL Temperature for node 0x%04X", node_info->unicast);
     node_info->color_mode = color_mode_t::color_temp;
 
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_send_light(node_info);
+        return;
+    }
+
     esp_ble_mesh_client_common_param_t common = {0};
     esp_ble_mesh_light_client_set_state_t set_state_light = {0};
 
@@ -100,6 +114,13 @@ void ble_mesh_light_hsl_set(const std::shared_ptr<bm2mqtt_node_info>& node_info)
         return;
 
     node_info->color_mode = color_mode_t::hs;
+
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_send_light(node_info);
+        return;
+    }
+
     // In HSL color space, L=0.5 (half of max) is the pure saturated color.
     // Scale HA range [0, max_lightness] → [0, max_lightness/2]; CTL mode gets the full range.
     const uint16_t hue = node_info->hsl_h;
@@ -138,6 +159,12 @@ void ble_mesh_gen_onoff_set(const std::shared_ptr<bm2mqtt_node_info>& node_info)
 {
     if (!node_info)
         return;
+
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_send_onoff(node_info);
+        return;
+    }
 
     const bool onoff = node_info->onoff;
     message_queue().enqueue(node_info,
@@ -397,6 +424,12 @@ void ble_mesh_lightness_set(const std::shared_ptr<bm2mqtt_node_info>& node_info)
 {
     if (!node_info)
         return;
+
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_send_light(node_info);
+        return;
+    }
 
     const uint16_t lightness = node_info->hsl_l;
     message_queue().enqueue(node_info,
