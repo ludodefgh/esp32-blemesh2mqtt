@@ -1368,18 +1368,29 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
         }
 
         // Light states are bound to Generic OnOff: a light Set can switch the node on or off
-        // without any OnOff Set, so take onoff from its ack.
+        // without any OnOff Set, so take onoff from its ack. During a transition (op_en) the
+        // present lightness is still 0 on a light turning on: use the target instead.
         switch (opcode)
         {
         case ESP_BLE_MESH_MODEL_OP_LIGHT_LIGHTNESS_SET:
-            node->onoff = param->status_cb.lightness_status.present_lightness > 0;
+        {
+            const auto &status = param->status_cb.lightness_status;
+            node->onoff = (status.op_en ? status.target_lightness : status.present_lightness) > 0;
             break;
+        }
         case ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_SET:
-            node->onoff = param->status_cb.hsl_status.hsl_lightness > 0;
+        {
+            // HSL Status has no target field: fall back on the lightness we asked for.
+            const auto &status = param->status_cb.hsl_status;
+            node->onoff = (status.op_en ? node->hsl_l : status.hsl_lightness) > 0;
             break;
+        }
         case ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_SET:
-            node->onoff = param->status_cb.ctl_status.present_ctl_lightness > 0;
+        {
+            const auto &status = param->status_cb.ctl_status;
+            node->onoff = (status.op_en ? status.target_ctl_lightness : status.present_ctl_lightness) > 0;
             break;
+        }
         default:
             break;
         }
