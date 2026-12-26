@@ -42,6 +42,7 @@ constexpr int SEND_REPEATS = 3;
 constexpr int SEND_REPEAT_GAP_MS = 120;
 constexpr int64_t READ_BACK_US = 2500000;
 constexpr int64_t STALE_STATUS_US = 2000000; // a status this soon after a command may predate it
+constexpr int64_t CONFIRM_US = 5000000; // an "off" this soon after an "on" means it was lost
 constexpr int64_t POLL_PERIOD_US = 15000000;
 
 struct nordlux_command
@@ -49,6 +50,7 @@ struct nordlux_command
     bool on = false;
     bool set_light = false; // percent and white/colour still have to be sent
     bool colour = false;
+    bool is_retry = false;
     uint8_t percent = 100;
     uint16_t raw_temp = RAW_UNCHANGED;
     std::array<uint8_t, 3> rgb{};
@@ -59,7 +61,9 @@ struct nordlux_light
     bool pending = false;
     nordlux_command command; // set_light can outlive pending: an OFF overtook the light values
     bool colour_known = false; // node->hsl_h/hsl_s is the light's colour: it can't be read back
-    bool lit = false;        // last known on/off: a light Set doesn't turn the light on
+    bool lit = false;        // confirmed on by a status: a light Set doesn't turn the light on
+    bool retry_on = false;   // send last_on again, once, if the read-back says off
+    nordlux_command last_on;
     int64_t last_command_us = 0;
     int64_t next_poll_us = 0;
 };
@@ -239,9 +243,16 @@ static void service_light(uint16_t unicast)
             command = light.command;
             was_lit = light.lit;
             light.pending = false;
-            light.lit = command.on;
+            light.retry_on = command.on && !command.is_retry;
             if (command.on)
+            {
+                light.last_on = command;
                 light.command.set_light = false;
+            }
+            else
+            {
+                light.lit = false;
+            }
             light.last_command_us = now;
         }
         else if (now >= light.next_poll_us)
@@ -288,6 +299,8 @@ void nordlux_attach(const std::shared_ptr<bm2mqtt_node_info> &node)
     if (node->features == 0)
         return; // composition not received yet: must stay recognisable as unconfigured
 
+    if (!(node->features & FEATURE_LIGHT_HSL))
+        node_manager().mark_node_info_dirty();
     node->features |= FEATURE_LIGHT_HSL; // colour, although it has no HSL Server
     node->min_lightness = node->min_hue = node->min_saturation = 0;
     node->max_lightness = node->max_hue = node->max_saturation = 65535;
@@ -310,6 +323,14 @@ void nordlux_attach(const std::shared_ptr<bm2mqtt_node_info> &node)
     }
 }
 
+void nordlux_attach_known_lights()
+{
+    node_manager().for_each_node([](std::shared_ptr<bm2mqtt_node_info> &node)
+                                 {
+        if (node_is_nordlux(node))
+            nordlux_attach(node); });
+}
+
 static void submit(uint16_t unicast, const nordlux_command &command)
 {
     std::lock_guard<std::mutex> lock(lights_mutex);
@@ -319,6 +340,7 @@ static void submit(uint16_t unicast, const nordlux_command &command)
         light.command = command;
     else
         light.command.on = command.on;
+    light.command.is_retry = false;
     light.pending = true;
     if (nordlux_task_handle)
     {
@@ -390,6 +412,17 @@ void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint1
         if (light.pending || (light.last_command_us && esp_timer_get_time() - light.last_command_us < STALE_STATUS_US))
             return;
         light.lit = on;
+        const bool lost = !on && light.retry_on && esp_timer_get_time() - light.last_command_us < CONFIRM_US;
+        light.retry_on = false;
+        if (lost)
+        {
+            LOG_WARN(TAG, "0x%04X: still off, sending the command again", node->unicast);
+            light.command = light.last_on;
+            light.command.is_retry = true;
+            light.pending = true;
+            xTaskNotifyGive(nordlux_task_handle);
+            return;
+        }
         if (on && light.command.set_light)
         {
             light.command.set_light = false; // switched on from elsewhere: show its real state
