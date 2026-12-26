@@ -133,6 +133,12 @@ std::string mqtt_get_node_discovery_id(const std::shared_ptr<bm2mqtt_node_info>&
     return {};
 }
 
+static void mqtt_subscribe_all_nodes(esp_mqtt_client_handle_t client)
+{
+    node_manager().for_each_node([client](std::shared_ptr<bm2mqtt_node_info>& node_info)
+                                 { mqtt_subscribe_node(client, node_info); });
+}
+
 void mqtt_subscribe_node(esp_mqtt_client_handle_t client, const std::shared_ptr<bm2mqtt_node_info>& node_info)
 {
     int msg_id = esp_mqtt_client_subscribe(client, mqtt_get_node_set_topic(node_info).c_str(), 0);
@@ -170,8 +176,10 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32
         esp_mqtt5_client_set_publish_property(client, &publish_property);
         esp_mqtt5_client_set_subscribe_property(client, &subscribe_property);
 
+        // Directly, not through message_queue(): an unreachable node's queue takes long to drain.
+        mqtt_subscribe_all_nodes(client);
         // Node discovery isn't retained, and a retained HA "online" is ignored: announce here.
-        ble_mesh_republish_all_nodes_to_mqtt(); // subscribes + (re)announces provisioned nodes
+        ble_mesh_republish_all_nodes_to_mqtt();
         mqtt_republish_all_external_nodes(); // subscribes + (re)announces restored/known nodes
         mqtt_bridge_subscribe(client);
 
