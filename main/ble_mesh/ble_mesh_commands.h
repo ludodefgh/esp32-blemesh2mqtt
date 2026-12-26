@@ -15,4 +15,5 @@ void ble_mesh_ctl_temperature_get(const std::shared_ptr<bm2mqtt_node_info>& node
 void ble_mesh_ctl_temperature_set(const std::shared_ptr<bm2mqtt_node_info>& node_info);
 void ble_mesh_ctl_temperature_range_get(const std::shared_ptr<bm2mqtt_node_info>& node_info);
 
-void ble_mesh_light_hsl_set(const std::shared_ptr<bm2mqtt_node_info>& node_info);
+// colour_changed: false when only the brightness did.
+void ble_mesh_light_hsl_set(const std::shared_ptr<bm2mqtt_node_info>& node_info, bool colour_changed = true);

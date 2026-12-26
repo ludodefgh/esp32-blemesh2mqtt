@@ -38,6 +38,7 @@
 #include "debug/debug_commands_registry.h"
 #include "debug_console_common.h"
 #include "message_queue.h"
+#include "nordlux.h"
 #include "mqtt/mqtt_bridge.h"
 #include "mqtt/mqtt_control.h"
 #include "mqtt/mqtt_external_control.h"
@@ -570,9 +571,19 @@ static esp_ble_mesh_model_t root_models[] = {
     ESP_BLE_MESH_MODEL_LIGHT_CTL_CLI(NULL, &ctl_cli),
 };
 
+#ifdef CONFIG_BLE_MESH_PROVISIONER
+static esp_ble_mesh_model_t vendor_models[] = {
+    ESP_BLE_MESH_VENDOR_MODEL(NORDLUX_CID, NORDLUX_LOCAL_VENDOR_MODEL, nordlux_vendor_ops, NULL, NULL),
+};
+
+static esp_ble_mesh_elem_t elements[] = {
+    ESP_BLE_MESH_ELEMENT(0, root_models, vendor_models),
+};
+#else
 static esp_ble_mesh_elem_t elements[] = {
     ESP_BLE_MESH_ELEMENT(0, root_models, ESP_BLE_MESH_MODEL_NONE),
 };
+#endif
 
 static esp_ble_mesh_comp_t composition = {
     .cid = CID_ESP,
@@ -994,7 +1005,9 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
     LOG_INFO(TAG, "Parsed node 0x%04X: elements=%d features=0x%02X",
              node_info.unicast_addr, node_info.element_count, node_info.features);
 
-    node->features = node_info.features;
+    // Nordlux: the colour feature added by nordlux_attach() isn't in the composition.
+    const uint16_t added_features = node_is_nordlux(node) ? node->features & FEATURE_LIGHT_HSL : 0;
+    node->features = node_info.features | added_features;
     node->light_ctl_temp_offset = node_info.light_ctl_temp_offset;
 
     // Store the company ID from composition data (reuse existing buf and data variables)
@@ -1385,6 +1398,11 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
                      param->status_cb.ctl_status.remain_time,
                      param->status_cb.ctl_status.target_ctl_lightness,
                      param->status_cb.ctl_status.target_ctl_temperature);
+            if (node_is_nordlux(node))
+            {
+                nordlux_on_ctl_status(node, param->status_cb.ctl_status.present_ctl_lightness,
+                                      param->status_cb.ctl_status.present_ctl_temperature);
+            }
         }
         break;
 
@@ -1664,6 +1682,9 @@ esp_err_t ble_mesh_init(void)
         LOG_ERROR(TAG, "Failed to set AppKey (err %d)", err);
         return err;
     }
+    // Every boot, not just on first AppKey add: earlier installs lack this binding.
+    // Queued behind the AppKey add/update in the BTC queue, so the AppKey exists by then.
+    nordlux_bind_local_model(PROV_OWN_ADDR, store.app_idx);
 
     LOG_INFO(TAG, "BLE Mesh Provisioner initialized (mode=standalone)");
 
@@ -2186,6 +2207,12 @@ void ble_mesh_refresh_node(const std::shared_ptr<bm2mqtt_node_info>& node_info, 
         node_info->uuid = device_uuid128{node->dev_uuid};
         node_info->unicast = node->unicast_addr;
         node_info->elem_num = node->element_num;
+    }
+
+    if (node_is_nordlux(node_info))
+    {
+        nordlux_attach(node_info); // polls its own state: the SIG Gets below are meaningless there
+        return;
     }
 
     if (node_info->features & FEATURE_GENERIC_ONOFF)
