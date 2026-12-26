@@ -812,7 +812,8 @@ void mqtt_parse_event_data(esp_mqtt_event_handle_t event)
                         }
                         else if (current_mode == color_mode_t::hs)
                         {
-                            ble_mesh_light_hsl_set(node_info);
+                            const bool colour_changed = cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(response.get(), "color"));
+                            ble_mesh_light_hsl_set(node_info, colour_changed);
                         }
                         else
                         {

@@ -23,8 +23,9 @@ void nordlux_bind_local_model(uint16_t element_addr, uint16_t app_idx);
 void nordlux_attach(const std::shared_ptr<bm2mqtt_node_info> &node);
 
 // Send the node's current on/off, or its current brightness + white/colour. Never block.
+// colour_requested: the colour itself was set, not just the brightness.
 void nordlux_send_onoff(const std::shared_ptr<bm2mqtt_node_info> &node);
-void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &node);
+void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &node, bool colour_requested);
 
 void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint16_t lightness, uint16_t temperature);
 #else
@@ -32,6 +33,6 @@ void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint1
 inline bool node_is_nordlux(const std::shared_ptr<bm2mqtt_node_info> &) { return false; }
 inline void nordlux_attach(const std::shared_ptr<bm2mqtt_node_info> &) {}
 inline void nordlux_send_onoff(const std::shared_ptr<bm2mqtt_node_info> &) {}
-inline void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &) {}
+inline void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &, bool) {}
 inline void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &, uint16_t, uint16_t) {}
 #endif

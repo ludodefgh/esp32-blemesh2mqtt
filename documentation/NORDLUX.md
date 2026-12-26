@@ -125,7 +125,10 @@ D2 11 11 | R | G | B | uv_lo | uv_hi | time | room | brightness
 | (none known) | | RGB colour | not readable |
 
 The bridge polls with CTL Get only. It derives on/off, brightness and white/colour mode from
-the reply.
+the reply. While it doesn't know the light's colour (after a bridge restart, or a colour set
+from the app), it changes brightness with temperature `901` so as not to overwrite the colour.
+That `901` keeps a **colour**, and not only a white temperature, is **not verified** on a real
+light.
 
 ## What the light ignores (tested)
 

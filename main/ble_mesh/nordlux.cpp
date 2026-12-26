@@ -47,7 +47,7 @@ constexpr int64_t POLL_PERIOD_US = 15000000;
 struct nordlux_command
 {
     bool on = false;
-    bool set_light = false; // also send percent and white/colour
+    bool set_light = false; // percent and white/colour still have to be sent
     bool colour = false;
     uint8_t percent = 100;
     uint16_t raw_temp = RAW_UNCHANGED;
@@ -57,7 +57,8 @@ struct nordlux_command
 struct nordlux_light
 {
     bool pending = false;
-    nordlux_command command; // newest one, valid while pending
+    nordlux_command command; // set_light can outlive pending: an OFF overtook the light values
+    bool colour_known = false; // node->hsl_h/hsl_s is the light's colour: it can't be read back
     bool lit = false;        // last known on/off: a light Set doesn't turn the light on
     int64_t last_command_us = 0;
     int64_t next_poll_us = 0;
@@ -239,6 +240,8 @@ static void service_light(uint16_t unicast)
             was_lit = light.lit;
             light.pending = false;
             light.lit = command.on;
+            if (command.on)
+                light.command.set_light = false;
             light.last_command_us = now;
         }
         else if (now >= light.next_poll_us)
@@ -308,13 +311,12 @@ static void submit(uint16_t unicast, const nordlux_command &command)
 {
     std::lock_guard<std::mutex> lock(lights_mutex);
     nordlux_light &light = lights[unicast];
-    // A plain "on" must not drop a brightness/colour that is still waiting to be sent.
-    const bool already_covered = light.pending && light.command.on && command.on && !command.set_light;
-    if (!already_covered)
-    {
+    // A plain on/off must not drop a brightness/colour that is still waiting to be sent.
+    if (command.set_light)
         light.command = command;
-        light.pending = true;
-    }
+    else
+        light.command.on = command.on;
+    light.pending = true;
     if (nordlux_task_handle)
     {
         xTaskNotifyGive(nordlux_task_handle);
@@ -326,34 +328,34 @@ void nordlux_send_onoff(const std::shared_ptr<bm2mqtt_node_info> &node)
     submit(node->unicast, {.on = node->onoff != 0});
 }
 
-void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &node)
+void nordlux_send_light(const std::shared_ptr<bm2mqtt_node_info> &node, bool colour_requested)
 {
+    bool colour_known;
+    {
+        std::lock_guard<std::mutex> lock(lights_mutex);
+        nordlux_light &light = lights[node->unicast];
+        light.colour_known = node->color_mode == color_mode_t::hs && (colour_requested || light.colour_known);
+        colour_known = light.colour_known;
+    }
+
+    const bool colour_mode = node->color_mode == color_mode_t::hs;
     node->onoff = node->hsl_l > 0;
     nordlux_command command;
     command.on = node->onoff;
     command.set_light = command.on;
-    command.colour = node->color_mode == color_mode_t::hs;
+    command.colour = colour_mode && colour_known;
     command.percent = lightness_to_percent(node->hsl_l);
-    command.raw_temp = node->curr_temp ? kelvin_to_raw(node->curr_temp) : RAW_UNCHANGED;
+    command.raw_temp = !colour_mode && node->curr_temp ? kelvin_to_raw(node->curr_temp) : RAW_UNCHANGED;
     command.rgb = hue_sat_to_rgb(node->hsl_h, node->hsl_s);
     submit(node->unicast, command);
 }
 
-void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint16_t lightness, uint16_t temperature)
+// Brightness and white/colour from a status, compared in the light's own units so rounding
+// doesn't show up as a change.
+static bool sync_light_values(const std::shared_ptr<bm2mqtt_node_info> &node, uint16_t lightness, uint16_t temperature)
 {
-    const bool on = lightness > 0;
-    {
-        std::lock_guard<std::mutex> lock(lights_mutex);
-        nordlux_light &light = lights[node->unicast];
-        if (light.pending || (light.last_command_us && esp_timer_get_time() - light.last_command_us < STALE_STATUS_US))
-            return;
-        light.lit = on;
-    }
-
-    // Compared in the light's own units, so rounding doesn't show up as a change.
-    bool changed = (node->onoff != 0) != on;
-    node->onoff = on;
-    if (on && lightness <= 100 && lightness_to_percent(node->hsl_l) != lightness)
+    bool changed = false;
+    if (lightness > 0 && lightness <= 100 && lightness_to_percent(node->hsl_l) != lightness)
     {
         node->hsl_l = lightness * 65535 / 100;
         changed = true;
@@ -371,6 +373,31 @@ void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint1
             node->curr_temp = map(temperature, RAW_WARM, RAW_COLD, KELVIN_WARM, KELVIN_COLD);
             changed = true;
         }
+    }
+    return changed;
+}
+
+void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint16_t lightness, uint16_t temperature)
+{
+    const bool on = lightness > 0;
+    bool light_unsent;
+    {
+        std::lock_guard<std::mutex> lock(lights_mutex);
+        nordlux_light &light = lights[node->unicast];
+        if (light.pending || (light.last_command_us && esp_timer_get_time() - light.last_command_us < STALE_STATUS_US))
+            return;
+        light.lit = on;
+        light_unsent = light.command.set_light;
+        if (temperature != RAW_UNCHANGED && !light_unsent)
+            light.colour_known = false; // white now: a later colour would come from elsewhere
+    }
+
+    bool changed = (node->onoff != 0) != on;
+    node->onoff = on;
+    // Otherwise Home Assistant already shows the values the next "on" will send.
+    if (!light_unsent && sync_light_values(node, lightness, temperature))
+    {
+        changed = true;
     }
 
     if (changed)
