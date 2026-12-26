@@ -63,11 +63,6 @@ static esp_mqtt5_subscribe_property_config_t subscribe_property = {
 //     //.share_name = "group1",
 // };
 
-static esp_mqtt5_disconnect_property_config_t disconnect_property = {
-    .session_expiry_interval = 60,
-    .disconnect_reason = 0,
-};
-
 static std::string get_node_base_topic(const std::shared_ptr<bm2mqtt_node_info>& node_info)
 {
     if (!node_info)
@@ -202,10 +197,6 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32
         break;
     case MQTT_EVENT_UNSUBSCRIBED:
         LOG_INFO(TAG, "MQTT_EVENT_UNSUBSCRIBED, msg_id=%d", event->msg_id);
-        esp_mqtt5_client_set_disconnect_property(client, &disconnect_property);
-        esp_mqtt5_client_delete_user_property(disconnect_property.user_property);
-        disconnect_property.user_property = NULL;
-        esp_mqtt_client_disconnect(client);
         break;
     case MQTT_EVENT_PUBLISHED:
         LOG_INFO(TAG, "MQTT_EVENT_PUBLISHED, msg_id=%d", event->msg_id);
