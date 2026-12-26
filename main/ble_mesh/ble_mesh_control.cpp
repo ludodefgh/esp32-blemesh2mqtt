@@ -427,6 +427,15 @@ static void upsert_external_node_lightness(uint16_t addr, uint16_t lightness)
     finish_external_light_upsert(addr, was_new, feature_newly_set, &send_external_lightness_range_get);
 }
 
+// Our latest HSL Set. One is enough: external_node_queue() has a single message in flight.
+static struct
+{
+    uint16_t addr;
+    uint16_t hue;
+    uint16_t saturation;
+    uint16_t lightness;
+} external_hsl_in_flight;
+
 static void upsert_external_node_hsl(uint16_t addr, uint16_t hue, uint16_t saturation, uint16_t lightness, bool from_set)
 {
     bool was_new = false;
@@ -1041,6 +1050,22 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
     node_manager().mark_node_info_dirty();
 }
 
+// During a transition a light turning off still reports ON as present state: use the target.
+static uint8_t onoff_from_status(const esp_ble_mesh_gen_onoff_status_cb_t &status)
+{
+    return status.op_en ? status.target_onoff : status.present_onoff;
+}
+
+static int16_t level_from_status(const esp_ble_mesh_gen_level_status_cb_t &status)
+{
+    return status.op_en ? status.target_level : status.present_level;
+}
+
+static uint16_t lightness_from_status(const esp_ble_mesh_light_lightness_status_cb_t &status)
+{
+    return status.op_en ? status.target_lightness : status.present_lightness;
+}
+
 static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t event,
                                        esp_ble_mesh_generic_client_cb_param_t *param)
 {
@@ -1079,11 +1104,11 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
             {
             case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
             case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET:
-                upsert_external_node_onoff(addr, param->status_cb.onoff_status.present_onoff);
+                upsert_external_node_onoff(addr, onoff_from_status(param->status_cb.onoff_status));
                 break;
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_GET:
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_SET:
-                upsert_external_node_level(addr, param->status_cb.level_status.present_level);
+                upsert_external_node_level(addr, level_from_status(param->status_cb.level_status));
                 break;
             default:
                 break;
@@ -1094,10 +1119,10 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
             switch (opcode)
             {
             case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_STATUS:
-                upsert_external_node_onoff(addr, param->status_cb.onoff_status.present_onoff);
+                upsert_external_node_onoff(addr, onoff_from_status(param->status_cb.onoff_status));
                 break;
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_STATUS:
-                upsert_external_node_level(addr, param->status_cb.level_status.present_level);
+                upsert_external_node_level(addr, level_from_status(param->status_cb.level_status));
                 break;
             default:
                 break;
@@ -1117,14 +1142,14 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
         {
             // esp_ble_mesh_generic_client_set_state_t set_state = {0};
-            node->onoff = param->status_cb.onoff_status.present_onoff;
+            node->onoff = onoff_from_status(param->status_cb.onoff_status);
             LOG_INFO(TAG, "ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET onoff: 0x%02x", node->onoff);
         }
         break;
 
         case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_GET:
         {
-            node->level = param->status_cb.level_status.present_level;
+            node->level = level_from_status(param->status_cb.level_status);
             LOG_INFO(TAG, "Level Status (Get): %d", node->level);
         }
         break;
@@ -1134,25 +1159,25 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         }
         break;
     case ESP_BLE_MESH_GENERIC_CLIENT_SET_STATE_EVT:
-        message_queue().handle_ack(node, opcode);
-
         switch (opcode)
         {
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET:
         {
-            node->onoff = param->status_cb.onoff_status.present_onoff;
+            node->onoff = onoff_from_status(param->status_cb.onoff_status);
             LOG_INFO(TAG, "[Ack] OnOff set: 0x%02x", node->onoff);
         }
         break;
         case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_SET:
         {
-            node->level = param->status_cb.level_status.present_level;
-            LOG_INFO(TAG, "[Ack] Level Set: %d", param->status_cb.level_status.present_level);
+            node->level = level_from_status(param->status_cb.level_status);
+            LOG_INFO(TAG, "[Ack] Level Set: %d", node->level);
         }
         break;
         default:
             break;
         }
+        // After the state update: the ack releases the queued status publish.
+        message_queue().handle_ack(node, opcode);
         break;
     case ESP_BLE_MESH_GENERIC_CLIENT_PUBLISH_EVT:
         LOG_INFO(TAG, "ESP_BLE_MESH_GENERIC_CLIENT_PUBLISH_EVT");
@@ -1171,8 +1196,8 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         }
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET:
         {
-            node->onoff = param->status_cb.onoff_status.present_onoff;
-            LOG_WARN(TAG, "TIMEOUT: OnOFF Set: 0x%02x", node->onoff);
+            // No status on a timeout: status_cb is garbage, keep the last known state.
+            LOG_WARN(TAG, "TIMEOUT: OnOFF Set");
 
             break;
         }
@@ -1230,23 +1255,32 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
             (event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_LIGHTNESS_SET) ||
             (event == ESP_BLE_MESH_LIGHT_CLIENT_PUBLISH_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_LIGHTNESS_STATUS))
         {
-            upsert_external_node_lightness(addr, param->status_cb.lightness_status.present_lightness);
+            upsert_external_node_lightness(addr, lightness_from_status(param->status_cb.lightness_status));
         }
         else if ((event == ESP_BLE_MESH_LIGHT_CLIENT_GET_STATE_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_GET) ||
                  (event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_SET) ||
                  (event == ESP_BLE_MESH_LIGHT_CLIENT_PUBLISH_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_STATUS))
         {
-            upsert_external_node_hsl(addr, param->status_cb.hsl_status.hsl_hue,
-                                      param->status_cb.hsl_status.hsl_saturation,
-                                      param->status_cb.hsl_status.hsl_lightness,
-                                      event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT);
+            const auto &status = param->status_cb.hsl_status;
+            const bool from_set = event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT;
+            // No target field in an HSL Status: use what we asked for.
+            if (from_set && status.op_en && external_hsl_in_flight.addr == addr)
+            {
+                const auto &sent = external_hsl_in_flight;
+                upsert_external_node_hsl(addr, sent.hue, sent.saturation, sent.lightness, from_set);
+            }
+            else
+            {
+                upsert_external_node_hsl(addr, status.hsl_hue, status.hsl_saturation, status.hsl_lightness, from_set);
+            }
         }
         else if ((event == ESP_BLE_MESH_LIGHT_CLIENT_GET_STATE_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_GET) ||
                  (event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_SET) ||
                  (event == ESP_BLE_MESH_LIGHT_CLIENT_PUBLISH_EVT && opcode == ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_STATUS))
         {
-            upsert_external_node_ctl(addr, param->status_cb.ctl_status.present_ctl_temperature,
-                                      param->status_cb.ctl_status.present_ctl_lightness,
+            const auto &status = param->status_cb.ctl_status;
+            upsert_external_node_ctl(addr, status.op_en ? status.target_ctl_temperature : status.present_ctl_temperature,
+                                      status.op_en ? status.target_ctl_lightness : status.present_ctl_lightness,
                                       event == ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT);
         }
         // Range Get replies: always unicast (see send_external_*_range_get), so only
@@ -1367,19 +1401,34 @@ void ble_mesh_light_client_cb(esp_ble_mesh_light_client_cb_event_t event,
             LOG_INFO("[ble_mesh_light_client_cb] [ESP_BLE_MESH_LIGHT_CLIENT_SET_STATE_EVT]", "Set state response: Error Code : %i", param->error_code);
         }
 
-        message_queue().handle_ack(node, opcode);
-
+        // Light states are bound to Generic OnOff: a light Set can switch the node on or off
+        // without any OnOff Set, so take onoff from its ack. During a transition (op_en) the
+        // present lightness is still 0 on a light turning on: use the target instead.
         switch (opcode)
         {
-        case ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_TEMPERATURE_SET:
+        case ESP_BLE_MESH_MODEL_OP_LIGHT_LIGHTNESS_SET:
         {
-            // node->hsl_h = param->status_cb.hsl_status.hsl_hue;
-            // node->hsl_l = param->status_cb.hsl_status.hsl_lightness;
-            // node->hsl_s = param->status_cb.hsl_status.hsl_saturation;
-            // LOG_INFO(TAG, "ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_STATUS h=%d s=%d l=%d", node->hsl_h, node->hsl_s ,node->hsl_l);
+            node->onoff = lightness_from_status(param->status_cb.lightness_status) > 0;
+            break;
         }
-        break;
+        case ESP_BLE_MESH_MODEL_OP_LIGHT_HSL_SET:
+        {
+            // HSL Status has no target field: fall back on the lightness we asked for.
+            const auto &status = param->status_cb.hsl_status;
+            node->onoff = (status.op_en ? node->hsl_l : status.hsl_lightness) > 0;
+            break;
         }
+        case ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_SET:
+        {
+            const auto &status = param->status_cb.ctl_status;
+            node->onoff = (status.op_en ? status.target_ctl_lightness : status.present_ctl_lightness) > 0;
+            break;
+        }
+        default:
+            break;
+        }
+
+        message_queue().handle_ack(node, opcode);
         break;
 
     case ESP_BLE_MESH_LIGHT_CLIENT_PUBLISH_EVT:
@@ -1980,6 +2029,7 @@ esp_err_t ble_mesh_send_external_hsl_command(uint16_t addr, uint16_t hue, uint16
         set_state.hsl_set.op_en = false;
         set_state.hsl_set.delay = 0;
         set_state.hsl_set.tid = store.tid++;
+        external_hsl_in_flight = {addr, hue, saturation, set_state.hsl_set.hsl_lightness};
 
         esp_err_t err = esp_ble_mesh_light_client_set_state(&common, &set_state);
         if (err != ESP_OK)
@@ -2337,10 +2387,12 @@ void ble_mesh_republish_all_nodes_to_mqtt(void)
     LOG_INFO(TAG, "Republishing all nodes to MQTT");
     node_manager().for_each_node([](std::shared_ptr<bm2mqtt_node_info>& node)
     {
+        if (node->features == 0)
+            return; // composition never received: HA would get a dead on/off light
+
         message_queue().enqueue(node, message_payload{
             .send = [](std::shared_ptr<bm2mqtt_node_info> &node)
             {
-                mqtt_subscribe_node(mqtt_get_client(), node);
                 mqtt_send_discovery(node);
                 mqtt_node_send_status(node);
             },

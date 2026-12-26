@@ -135,6 +135,8 @@ esp_err_t prov_complete(esp_ble_mesh_prov_cb_param_t::ble_mesh_provisioner_prov_
         return ESP_FAIL;
     }
 
+    // Re-provisioned node: a Node Reset left from its previous life would remove it again.
+    message_queue().clear_queue(node);
     message_queue().enqueue(node,
                             message_payload{
                                 .send = [](std::shared_ptr<bm2mqtt_node_info> &node) // shared_ptr captured by value, keeps node alive
