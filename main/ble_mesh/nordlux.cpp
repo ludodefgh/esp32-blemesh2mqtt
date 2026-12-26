@@ -285,6 +285,9 @@ static void nordlux_task(void *)
 
 void nordlux_attach(const std::shared_ptr<bm2mqtt_node_info> &node)
 {
+    if (node->features == 0)
+        return; // composition not received yet: must stay recognisable as unconfigured
+
     node->features |= FEATURE_LIGHT_HSL; // colour, although it has no HSL Server
     node->min_lightness = node->min_hue = node->min_saturation = 0;
     node->max_lightness = node->max_hue = node->max_saturation = 65535;
@@ -387,6 +390,11 @@ void nordlux_on_ctl_status(const std::shared_ptr<bm2mqtt_node_info> &node, uint1
         if (light.pending || (light.last_command_us && esp_timer_get_time() - light.last_command_us < STALE_STATUS_US))
             return;
         light.lit = on;
+        if (on && light.command.set_light)
+        {
+            light.command.set_light = false; // switched on from elsewhere: show its real state
+            light.colour_known = false;
+        }
         light_unsent = light.command.set_light;
         if (temperature != RAW_UNCHANGED && !light_unsent)
             light.colour_known = false; // white now: a later colour would come from elsewhere

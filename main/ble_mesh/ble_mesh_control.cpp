@@ -1005,7 +1005,9 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
     LOG_INFO(TAG, "Parsed node 0x%04X: elements=%d features=0x%02X",
              node_info.unicast_addr, node_info.element_count, node_info.features);
 
-    node->features = node_info.features;
+    // Nordlux: the colour feature added by nordlux_attach() isn't in the composition.
+    const uint16_t added_features = node_is_nordlux(node) ? node->features & FEATURE_LIGHT_HSL : 0;
+    node->features = node_info.features | added_features;
     node->light_ctl_temp_offset = node_info.light_ctl_temp_offset;
 
     // Store the company ID from composition data (reuse existing buf and data variables)
