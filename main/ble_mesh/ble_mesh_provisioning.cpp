@@ -645,7 +645,7 @@ int unprovision_all_nodes(int argc, char **argv)
     return 0;
 }
 
-extern bool get_composition_data_debug;
+extern uint16_t composition_debug_addr;
 int get_composition_data(int argc, char **argv)
 {
     int nerrors = arg_parse(argc, argv, (void **)&node_index_args);
@@ -657,8 +657,7 @@ int get_composition_data(int argc, char **argv)
     }
     if (auto node_info = node_manager().get_node(node_index_args.node_index->ival[0]); node_info && node_info->unicast != ESP_BLE_MESH_ADDR_UNASSIGNED)
     {
-
-        get_composition_data_debug = true;
+        composition_debug_addr = node_info->unicast;
         esp_ble_mesh_client_common_param_t common = {0};
         esp_ble_mesh_cfg_client_get_state_t get_state = {0};
         node_manager().ble_mesh_set_msg_common(&common, node_info, config_client.model, ESP_BLE_MESH_MODEL_OP_COMPOSITION_DATA_GET);
@@ -666,6 +665,7 @@ int get_composition_data(int argc, char **argv)
         auto err = esp_ble_mesh_config_client_get_state(&common, &get_state);
         if (err)
         {
+            composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED;
             LOG_ERROR(TAG, "Send config comp data get failed");
             return ESP_FAIL;
         }

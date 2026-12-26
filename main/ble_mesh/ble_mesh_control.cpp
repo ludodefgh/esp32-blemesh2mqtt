@@ -602,7 +602,7 @@ typedef struct
     uint16_t features{0};
 } parsed_node_info_t;
 
-bool get_composition_data_debug = false;
+uint16_t composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED; // node queried by get_composition_data
 parsed_node_info_t parse_composition_data(const uint8_t *data, size_t length, uint16_t unicast_addr)
 {
     parsed_node_info_t info = {
@@ -925,14 +925,33 @@ static void ble_mesh_config_client_cb(esp_ble_mesh_cfg_client_cb_event_t event,
         {
         case ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD:
         {
-            LOG_INFO(TAG, "ESP_BLE_MESH_CFG_CLIENT_SET_STATE_EVT -- > ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD");
+            const uint8_t status = param->status_cb.appkey_status.status;
+            LOG_INFO(TAG, "ESP_BLE_MESH_CFG_CLIENT_SET_STATE_EVT -- > ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD, status 0x%02X", status);
+            // Re-adding the same key is a Success; 0x06 (Key Index Already Stored) means the node holds
+            // a different key at that index, so it couldn't decrypt anything we send.
+            if (status != 0x00)
+            {
+                LOG_ERROR(TAG, "AppKey Add refused by node 0x%04X, status 0x%02X: not binding models", node->unicast, status);
+                break;
+            }
             node->features_to_bind = node->features;
             Bind_App_Key_queue(node);
         }
         break;
         case ESP_BLE_MESH_MODEL_OP_MODEL_APP_BIND:
         {
-            LOG_INFO(TAG, "ESP_BLE_MESH_CFG_CLIENT_SET_STATE_EVT -- > ESP_BLE_MESH_MODEL_OP_MODEL_APP_BIND");
+            const uint8_t status = param->status_cb.model_app_status.status;
+            const uint16_t model_id = param->status_cb.model_app_status.model_id;
+            const uint16_t element_addr = param->status_cb.model_app_status.element_addr;
+            if (status != 0x00)
+            {
+                LOG_ERROR(TAG, "Model App Bind failed: node 0x%04X element 0x%04X model 0x%04X, status 0x%02X",
+                          node->unicast, element_addr, model_id, status);
+            }
+            else
+            {
+                LOG_INFO(TAG, "Model App Bind OK: element 0x%04X model 0x%04X", element_addr, model_id);
+            }
         }
         break;
 
@@ -963,7 +982,10 @@ static void ble_mesh_config_client_cb(esp_ble_mesh_cfg_client_cb_event_t event,
         }
         break;
     case ESP_BLE_MESH_CFG_CLIENT_TIMEOUT_EVT:
-
+        if (opcode == ESP_BLE_MESH_MODEL_OP_COMPOSITION_DATA_GET && addr == composition_debug_addr)
+        {
+            composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED;
+        }
         message_queue().handle_timeout(node, opcode);
 
         break;
@@ -971,6 +993,33 @@ static void ble_mesh_config_client_cb(esp_ble_mesh_cfg_client_cb_event_t event,
         LOG_ERROR(TAG, "Not a config client status message event");
         break;
     }
+}
+
+// Sends AppKey Add to a node; its Status starts Model App Bind of node->features, then MQTT discovery.
+void ble_mesh_enqueue_app_key_add(std::shared_ptr<bm2mqtt_node_info> node, uint8_t retries)
+{
+    if (!node)
+        return;
+
+    message_queue().enqueue(node, message_payload{
+                                      .send = [](std::shared_ptr<bm2mqtt_node_info> &node) // shared_ptr captured by value, keeps node alive
+                                      {
+                                          LOG_WARN(TAG, "Sending AppKey Add to node 0x%04X", node->unicast);
+                                          esp_ble_mesh_client_common_param_t common = {0};
+                                          esp_ble_mesh_cfg_client_set_state_t set_state = {0};
+                                          node_manager().ble_mesh_set_msg_common(&common, node, config_client.model, ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD);
+                                          set_state.app_key_add.net_idx = store.net_idx;
+                                          set_state.app_key_add.app_idx = store.app_idx;
+                                          memcpy(set_state.app_key_add.app_key, prov_key.app_key, 16);
+                                          esp_err_t err = esp_ble_mesh_config_client_set_state(&common, &set_state);
+                                          if (err)
+                                          {
+                                              LOG_ERROR(TAG, "Sending AppKey Add failed");
+                                          }
+                                      },
+                                      .opcode = ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD,
+                                      .retries_left = retries,
+                                  });
 }
 
 void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param, std::shared_ptr<bm2mqtt_node_info> node)
@@ -1014,29 +1063,14 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
         node->color_mode = color_mode_t::color_temp;
     }
 
-    if (!get_composition_data_debug)
+    if (addr == composition_debug_addr)
     {
-        message_queue().enqueue(node, message_payload{
-                                          .send = [](std::shared_ptr<bm2mqtt_node_info> &node) // shared_ptr captured by value, keeps node alive
-                                          {
-                                              LOG_WARN(TAG, "Requesting composition for node 0x%04X", node->unicast);
-                                              esp_ble_mesh_client_common_param_t common = {0};
-                                              esp_ble_mesh_cfg_client_set_state_t set_state = {0};
-                                              node_manager().ble_mesh_set_msg_common(&common, node, config_client.model, ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD);
-                                              set_state.app_key_add.net_idx = store.net_idx;
-                                              set_state.app_key_add.app_idx = store.app_idx;
-                                              memcpy(set_state.app_key_add.app_key, prov_key.app_key, 16);
-                                              esp_err_t err = esp_ble_mesh_config_client_set_state(&common, &set_state);
-                                              if (err)
-                                              {
-                                                  LOG_ERROR(TAG, "Requesting composition failed");
-                                              }
-                                          },
-                                          .opcode = ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD,
-                                          .retries_left = 3,
-                                      });
+        composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED;
     }
-    get_composition_data_debug = false;
+    else
+    {
+        ble_mesh_enqueue_app_key_add(node, 3);
+    }
 
     node_manager().mark_node_info_dirty();
 }
@@ -2372,6 +2406,44 @@ int print_registered_nodes(int argc, char **argv)
     return 0;
 }
 
+static struct
+{
+    struct arg_int *node_index;
+    struct arg_int *retries;
+    struct arg_end *end;
+} configure_node_args;
+
+// Finishes the configuration of an already provisioned node whose AppKey Add / binding never
+// happened (e.g. its Composition Data was lost after provisioning): AppKey Add, Model App Bind
+// of the stored features, then MQTT discovery. Needs the features from get_composition_data.
+int configure_node(int argc, char **argv)
+{
+    int nerrors = arg_parse(argc, argv, (void **)&configure_node_args);
+    if (nerrors != 0)
+    {
+        arg_print_errors(stderr, configure_node_args.end, argv[0]);
+        return 1;
+    }
+
+    auto node = node_manager().get_node(configure_node_args.node_index->ival[0]);
+    if (!node || node->unicast == ESP_BLE_MESH_ADDR_UNASSIGNED)
+    {
+        LOG_ERROR(TAG, "No provisioned node with index %d", configure_node_args.node_index->ival[0]);
+        return 1;
+    }
+    if (node->features == 0)
+    {
+        LOG_ERROR(TAG, "Node 0x%04X has no known models: run get_composition_data -n <index> until it succeeds", node->unicast);
+        return 1;
+    }
+
+    int retries = configure_node_args.retries->count > 0 ? configure_node_args.retries->ival[0] : 10;
+    retries = std::clamp(retries, 1, 50);
+    LOG_WARN(TAG, "Configuring node 0x%04X (features 0x%04X), %d tries", node->unicast, node->features, retries);
+    ble_mesh_enqueue_app_key_add(node, static_cast<uint8_t>(retries));
+    return 0;
+}
+
 void register_blemesh_commands()
 {
     /* Register commands */
@@ -2396,6 +2468,19 @@ void register_blemesh_commands()
         .argtable = &ctl_bool_set_args,
     };
     ESP_ERROR_CHECK(register_console_command(&print_nodes_cmd));
+
+    configure_node_args.node_index = arg_int1("n", "node", "<node_index>", "Node index as reported by list_registered_devices");
+    configure_node_args.retries = arg_int0("r", "retries", "<tries>", "Tries for AppKey Add (default 10)");
+    configure_node_args.end = arg_end(2);
+
+    const esp_console_cmd_t configure_node_cmd = {
+        .command = "configure_node",
+        .help = "Send AppKey Add and bind the node's models (after get_composition_data), then MQTT discovery",
+        .hint = NULL,
+        .func = &configure_node,
+        .argtable = &configure_node_args,
+    };
+    ESP_ERROR_CHECK(register_console_command(&configure_node_cmd));
 }
 
 REGISTER_DEBUG_COMMAND(register_blemesh_commands);
