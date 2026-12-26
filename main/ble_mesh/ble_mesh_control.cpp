@@ -1041,6 +1041,12 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
     node_manager().mark_node_info_dirty();
 }
 
+// During a transition a light turning off still reports ON as present state: use the target.
+static uint8_t onoff_from_status(const esp_ble_mesh_gen_onoff_status_cb_t &status)
+{
+    return status.op_en ? status.target_onoff : status.present_onoff;
+}
+
 static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t event,
                                        esp_ble_mesh_generic_client_cb_param_t *param)
 {
@@ -1117,7 +1123,7 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
         {
             // esp_ble_mesh_generic_client_set_state_t set_state = {0};
-            node->onoff = param->status_cb.onoff_status.present_onoff;
+            node->onoff = onoff_from_status(param->status_cb.onoff_status);
             LOG_INFO(TAG, "ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET onoff: 0x%02x", node->onoff);
         }
         break;
@@ -1138,7 +1144,7 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         {
         case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET:
         {
-            node->onoff = param->status_cb.onoff_status.present_onoff;
+            node->onoff = onoff_from_status(param->status_cb.onoff_status);
             LOG_INFO(TAG, "[Ack] OnOff set: 0x%02x", node->onoff);
         }
         break;
