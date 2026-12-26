@@ -170,19 +170,6 @@ void message_queue_manager::failsafe_callback(void *arg)
     }
 }
 
-// A NODE_RESET ack/timeout with nothing left queued: the node goes, queue included.
-void message_queue_manager::unlock_and_reset_if_done(std::unique_lock<std::mutex> &lock, const std::shared_ptr<bm2mqtt_node_info> &node, uint32_t opcode)
-{
-    auto it = node_queues.find(node);
-    const bool reset = opcode == ESP_BLE_MESH_MODEL_OP_NODE_RESET && it != node_queues.end() && it->second.queue.empty();
-    lock.unlock();
-    if (reset)
-    {
-        LOG_WARN(TAG, "Node reset opcode 0x%08X received, removing node queue", opcode);
-        ble_mesh_reset_node(node);
-    }
-}
-
 void message_queue_manager::handle_ack(const std::shared_ptr<bm2mqtt_node_info>& node, uint32_t opcode)
 {
     if (!node)
@@ -209,8 +196,6 @@ void message_queue_manager::handle_ack(const std::shared_ptr<bm2mqtt_node_info>&
     {
         LOG_WARN(TAG, "Opcode 0x%08X not found in the front [0x%08X] of the queue, waiting for next message", opcode, node_queue.queue.front().opcode);
     }
-
-    unlock_and_reset_if_done(lock, node, opcode);
 }
 
 void message_queue_manager::handle_timeout(const std::shared_ptr<bm2mqtt_node_info>& node, uint32_t opcode)
@@ -223,7 +208,7 @@ void message_queue_manager::handle_timeout(const std::shared_ptr<bm2mqtt_node_in
     on_timeout(lock, node, opcode);
 }
 
-// Releases the lock.
+// May release the lock.
 void message_queue_manager::on_timeout(std::unique_lock<std::mutex> &lock, const std::shared_ptr<bm2mqtt_node_info> &node, uint32_t opcode)
 {
     auto it = node_queues.find(node);
@@ -246,13 +231,18 @@ void message_queue_manager::on_timeout(std::unique_lock<std::mutex> &lock, const
         else
         {
             LOG_ERROR(TAG, "Message dropped: opcode 0x%08X", opcode);
+            if (opcode == ESP_BLE_MESH_MODEL_OP_NODE_RESET)
+            {
+                // Unreachable: remove it anyway, along with whatever is still queued for it.
+                lock.unlock();
+                ble_mesh_reset_node(node);
+                return;
+            }
             node_queue.queue.pop_front();
         }
         node_queue.waiting = false;
         dispatch(lock, node);
     }
-
-    unlock_and_reset_if_done(lock, node, opcode);
 }
 
 void message_queue_manager::clear_queue(const std::shared_ptr<bm2mqtt_node_info>& node)

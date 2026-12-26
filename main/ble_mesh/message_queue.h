@@ -63,7 +63,6 @@ public:
 private:
     void dispatch(std::unique_lock<std::mutex> &lock, const std::shared_ptr<bm2mqtt_node_info> &node);
     void on_timeout(std::unique_lock<std::mutex> &lock, const std::shared_ptr<bm2mqtt_node_info> &node, uint32_t opcode);
-    void unlock_and_reset_if_done(std::unique_lock<std::mutex> &lock, const std::shared_ptr<bm2mqtt_node_info> &node, uint32_t opcode);
     static void failsafe_callback(void *arg);
 
     mutable std::mutex mutex;
