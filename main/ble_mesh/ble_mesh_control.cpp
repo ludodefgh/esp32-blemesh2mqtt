@@ -602,7 +602,7 @@ typedef struct
     uint16_t features{0};
 } parsed_node_info_t;
 
-bool get_composition_data_debug = false;
+uint16_t composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED; // node queried by get_composition_data
 parsed_node_info_t parse_composition_data(const uint8_t *data, size_t length, uint16_t unicast_addr)
 {
     parsed_node_info_t info = {
@@ -982,7 +982,10 @@ static void ble_mesh_config_client_cb(esp_ble_mesh_cfg_client_cb_event_t event,
         }
         break;
     case ESP_BLE_MESH_CFG_CLIENT_TIMEOUT_EVT:
-
+        if (opcode == ESP_BLE_MESH_MODEL_OP_COMPOSITION_DATA_GET && addr == composition_debug_addr)
+        {
+            composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED;
+        }
         message_queue().handle_timeout(node, opcode);
 
         break;
@@ -1060,11 +1063,14 @@ void ble_mesh_on_composition_received(esp_ble_mesh_cfg_client_cb_param_t *param,
         node->color_mode = color_mode_t::color_temp;
     }
 
-    if (!get_composition_data_debug)
+    if (addr == composition_debug_addr)
+    {
+        composition_debug_addr = ESP_BLE_MESH_ADDR_UNASSIGNED;
+    }
+    else
     {
         ble_mesh_enqueue_app_key_add(node, 3);
     }
-    get_composition_data_debug = false;
 
     node_manager().mark_node_info_dirty();
 }
