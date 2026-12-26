@@ -1069,6 +1069,11 @@ static uint8_t onoff_from_status(const esp_ble_mesh_gen_onoff_status_cb_t &statu
     return status.op_en ? status.target_onoff : status.present_onoff;
 }
 
+static int16_t level_from_status(const esp_ble_mesh_gen_level_status_cb_t &status)
+{
+    return status.op_en ? status.target_level : status.present_level;
+}
+
 static uint16_t lightness_from_status(const esp_ble_mesh_light_lightness_status_cb_t &status)
 {
     return status.op_en ? status.target_lightness : status.present_lightness;
@@ -1116,7 +1121,7 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
                 break;
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_GET:
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_SET:
-                upsert_external_node_level(addr, param->status_cb.level_status.present_level);
+                upsert_external_node_level(addr, level_from_status(param->status_cb.level_status));
                 break;
             default:
                 break;
@@ -1130,7 +1135,7 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
                 upsert_external_node_onoff(addr, onoff_from_status(param->status_cb.onoff_status));
                 break;
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_STATUS:
-                upsert_external_node_level(addr, param->status_cb.level_status.present_level);
+                upsert_external_node_level(addr, level_from_status(param->status_cb.level_status));
                 break;
             default:
                 break;
@@ -1157,7 +1162,7 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
 
         case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_GET:
         {
-            node->level = param->status_cb.level_status.present_level;
+            node->level = level_from_status(param->status_cb.level_status);
             LOG_INFO(TAG, "Level Status (Get): %d", node->level);
         }
         break;
@@ -1177,8 +1182,8 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
         break;
         case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_SET:
         {
-            node->level = param->status_cb.level_status.present_level;
-            LOG_INFO(TAG, "[Ack] Level Set: %d", param->status_cb.level_status.present_level);
+            node->level = level_from_status(param->status_cb.level_status);
+            LOG_INFO(TAG, "[Ack] Level Set: %d", node->level);
         }
         break;
         default:
