@@ -42,7 +42,7 @@ constexpr int SEND_REPEATS = 3;
 constexpr int SEND_REPEAT_GAP_MS = 120;
 constexpr int64_t READ_BACK_US = 2500000;
 constexpr int64_t STALE_STATUS_US = 2000000; // a status this soon after a command may predate it
-constexpr int64_t CONFIRM_US = 5000000; // an "off" this soon after an "on" means it was lost
+constexpr int64_t CONFIRM_US = 60000000; // first status after an "on" says off: lost, unless it comes this late
 constexpr int64_t POLL_PERIOD_US = 15000000;
 
 struct nordlux_command
@@ -203,7 +203,7 @@ static void send_command(const std::shared_ptr<bm2mqtt_node_info> &node, const n
 }
 
 // CTL Get is acknowledged, so it goes through the queue like any other Get.
-static void enqueue_state_get(const std::shared_ptr<bm2mqtt_node_info> &node)
+static void enqueue_state_get(const std::shared_ptr<bm2mqtt_node_info> &node, uint8_t tries)
 {
     message_queue().enqueue(node, message_payload{
                                       .send = [](std::shared_ptr<bm2mqtt_node_info> &node)
@@ -217,7 +217,7 @@ static void enqueue_state_get(const std::shared_ptr<bm2mqtt_node_info> &node)
                                           }
                                       },
                                       .opcode = ESP_BLE_MESH_MODEL_OP_LIGHT_CTL_GET,
-                                      .retries_left = 1, // polled again anyway
+                                      .retries_left = tries,
                                   });
 }
 
@@ -227,6 +227,7 @@ static void service_light(uint16_t unicast)
     bool send = false;
     bool poll = false;
     bool was_lit = false;
+    uint8_t poll_tries = 1; // polled again anyway
     nordlux_command command;
     {
         std::lock_guard<std::mutex> lock(lights_mutex);
@@ -258,6 +259,8 @@ static void service_light(uint16_t unicast)
         else if (now >= light.next_poll_us)
         {
             poll = true;
+            if (light.retry_on)
+                poll_tries = 3; // an "on" is waiting to be confirmed
             light.next_poll_us = now + POLL_PERIOD_US;
         }
     }
@@ -272,7 +275,7 @@ static void service_light(uint16_t unicast)
     }
     else if (poll)
     {
-        enqueue_state_get(node);
+        enqueue_state_get(node, poll_tries);
     }
 }
 
