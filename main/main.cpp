@@ -19,6 +19,7 @@
 #include "ble_mesh/ble_mesh_control.h"
 #include "ble_mesh/ble_mesh_node.h"
 #include "ble_mesh/ble_mesh_provisioning.h"
+#include "ble_mesh/nordlux.h"
 #include "common/log_common.h"
 #include "debug/console_cmd.h"
 #include "debug/debug_commands_registry.h"
@@ -245,6 +246,7 @@ extern "C" void app_main()
     {
 
         node_manager().initialize();
+        nordlux_attach_known_lights();
         mqtt5_app_start();
         ble_mesh_refresh_all_nodes();
 
