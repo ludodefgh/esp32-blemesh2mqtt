@@ -1135,7 +1135,8 @@ static void ble_mesh_generic_client_cb(esp_ble_mesh_generic_client_cb_event_t ev
                 upsert_external_node_onoff(addr, onoff_from_status(param->status_cb.onoff_status));
                 break;
             case ESP_BLE_MESH_MODEL_OP_GEN_LEVEL_STATUS:
-                upsert_external_node_level(addr, level_from_status(param->status_cb.level_status));
+                // Published while moving: the real position, "closed" only once it is.
+                upsert_external_node_level(addr, param->status_cb.level_status.present_level);
                 break;
             default:
                 break;
