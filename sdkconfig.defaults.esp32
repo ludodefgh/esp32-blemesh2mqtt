@@ -15,3 +15,8 @@ CONFIG_ESP_SYSTEM_ESP32_SRAM1_REGION_AS_IRAM=y
 
 # Flash frequency - 40MHz
 CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+
+# BLE Mesh duplicate scan needs "Scan Duplicate By Device Address and Advertising Data"
+# (see BLE_MESH_USE_DUPLICATE_SCAN help). "By Device Address" makes the controller drop a
+# node's later mesh packets after its first one until scanning restarts.
+CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE=y
